@@ -583,6 +583,8 @@ impl Platform for WebPlatform {
             CursorStyle::DragLink => "alias",
             CursorStyle::DragCopy => "copy",
             CursorStyle::ContextualMenu => "context-menu",
+            // Modified by ibis inc.: the move cursor (ibisOffice K0142).
+            CursorStyle::Move => "move",
         };
 
         self.last_cursor_css.set(css_cursor);
