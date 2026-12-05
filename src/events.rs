@@ -1,3 +1,4 @@
+// Also modified by ibis inc. (ibisOffice K0147): touchend's default is cancelled only when the event can be cancelled.
 // Modified by ibis inc. (#209): two-finger touch is turned into PinchEvent (gpui's shared PinchTracker).
 // Also modified by ibis inc.: the hidden IME element is placed at the text being composed, and at the caret on the keydown before the composition starts.
 // Modified by ibis inc. for ibisOffice: ignore IME-processed keydown events
@@ -541,7 +542,10 @@ impl WebWindowInner {
     fn register_touch_end(self: &Rc<Self>) -> EventListenerHandle {
         self.listen_non_passive("touchend", move |event: JsValue| {
             let event: web_sys::Event = event.unchecked_into();
-            event.prevent_default();
+            // (ibis: only a touchend that can be cancelled: the one that ends a scroll the browser had begun cannot be, and asking logs a warning.)
+            if event.cancelable() {
+                event.prevent_default();
+            }
         })
     }
 
