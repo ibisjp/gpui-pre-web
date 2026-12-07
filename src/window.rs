@@ -789,6 +789,9 @@ impl PlatformWindow for WebWindow {
         self.inner.state.borrow().bounds.size
     }
 
+    // Added by ibis inc. (2026-12-07, K0191): the page's window is not placed by the program.
+    fn move_to(&mut self, _origin: Point<Pixels>) {}
+
     fn resize(&mut self, size: Size<Pixels>) {
         let style = self.inner.canvas.style();
         style
