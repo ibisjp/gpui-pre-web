@@ -1,5 +1,6 @@
 // Modified by ibis inc. (#209): holds the PinchTracker for two-finger touch.
 // Modified by ibis inc. for ibisOffice: `update_ime_position` moves the hidden IME element, which is also put at the caret after every frame.
+// Also modified by ibis inc. (#401, 2026-12-08): a frame waits while the GPU is more frames behind than the surface's `desired_maximum_frame_latency` (`frames_in_flight`).
 // Also modified by ibis inc. (#267): an iPad (iPadOS Safari, which answers as a Mac) is touch input.
 
 use crate::display::WebDisplay;
@@ -471,6 +472,17 @@ impl WebWindowInner {
             // (e.g. views invalidated during draw) schedule the next request
             // instead of being swallowed.
             this.raf_id.set(None);
+            // ibis (#401): while the GPU is more frames behind than the surface allows (`max_frame_latency`, the swapchain's limit that a native surface
+            // holds to and the browser's does not), the frame waits for the next animation frame (the window stays invalidated, so the frame drawn then
+            // shows the latest state): each frame queued holds its uploads (WebGL2: in the program's memory).
+            let behind = {
+                let state = this.state.borrow();
+                state.renderer.frames_in_flight() > state.renderer.max_frame_latency()
+            };
+            if behind {
+                this.wake_frame_loop();
+                return;
+            }
             this.with_callback(
                 |callbacks| &mut callbacks.request_frame,
                 |callback| {
