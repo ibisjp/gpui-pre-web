@@ -1,3 +1,4 @@
+// Modified by ibis inc. for ibisOffice (2026-12-13, #404 Web SVG text fontdb): register `canvas_text::render_svg_fallback_texts` with `gpui::set_svg_text_fallback_renderer`.
 use crate::CanvasFontFallback;
 use crate::dispatcher::WebDispatcher;
 use crate::display::WebDisplay;
@@ -178,6 +179,7 @@ impl WebPlatform {
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
         let text_system = Arc::new(WebTextSystem::new("IBM Plex Sans", canvas_font_fallback));
         let text_system: Arc<dyn PlatformTextSystem> = text_system;
+        gpui::set_svg_text_fallback_renderer(crate::canvas_text::render_svg_fallback_texts);
         let active_display: Rc<dyn PlatformDisplay> =
             Rc::new(WebDisplay::new(browser_window.clone()));
 

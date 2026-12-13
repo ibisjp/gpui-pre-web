@@ -1,14 +1,19 @@
+// Modified by ibis inc. for ibisOffice (2026-12-13, #404 Web SVG text fontdb): added `render_svg_fallback_texts` for compositing SVG `<text>` runs whose glyphs are absent from bundled wasm32 font files.
 use anyhow::{Context as _, Result, anyhow, ensure};
-use gpui::{Bounds, DevicePixels};
+use gpui::{Bounds, DevicePixels, SvgDominantBaseline, SvgFallbackText, SvgTextAnchor};
 use std::{cell::RefCell, collections::HashMap};
 use wasm_bindgen::{JsCast as _, JsValue};
 use web_sys::{OffscreenCanvas, OffscreenCanvasRenderingContext2d};
 
 const MAX_RASTER_DIMENSION: u32 = 4096;
 const MAX_RASTER_PIXELS: usize = 4 * 1024 * 1024;
+const MAX_SVG_FALLBACK_DIMENSION: u32 = 8192;
+const MAX_SVG_FALLBACK_CANVAS_DIM: u32 = 4096;
+const MAX_SVG_FALLBACK_PIXELS: usize = 8 * 1024 * 1024;
 
 thread_local! {
     static CANVAS: RefCell<Option<TextCanvas>> = const { RefCell::new(None) };
+    static SVG_TEXT_CANVAS: RefCell<Option<TextCanvas>> = const { RefCell::new(None) };
     static INSTALLED: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
 }
 
@@ -226,4 +231,168 @@ pub(crate) fn rasterize(
             Ok(alpha)
         }
     })
+}
+
+/// Composite SVG `<text>` runs onto a premultiplied RGBA pixmap using the browser's OffscreenCanvas
+/// so CJK / system glyphs absent from wasm32 bundled font files still render cleanly offline.
+pub(crate) fn render_svg_fallback_texts(
+    pixmap_rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    scale_x: f32,
+    scale_y: f32,
+    texts: &[SvgFallbackText],
+) {
+    if texts.is_empty()
+        || width == 0
+        || height == 0
+        || width > MAX_SVG_FALLBACK_DIMENSION
+        || height > MAX_SVG_FALLBACK_DIMENSION
+    {
+        return;
+    }
+    let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
+        return;
+    };
+    if pixmap_rgba.len() != pixel_count * 4 {
+        return;
+    }
+
+    // Keep the OffscreenCanvas within safe browser texture limits (e.g. 8192x2880 PDF export
+    // renders text at 4096x1440 = ~350 ppi and composites cleanly onto the full pixmap).
+    let dim_scale = (MAX_SVG_FALLBACK_CANVAS_DIM as f32 / width.max(height) as f32).min(1.0);
+    let area_scale = if pixel_count > MAX_SVG_FALLBACK_PIXELS {
+        (MAX_SVG_FALLBACK_PIXELS as f32 / pixel_count as f32).sqrt()
+    } else {
+        1.0
+    };
+    let down = dim_scale.min(area_scale);
+    let cw = if down < 1.0 {
+        ((width as f32 * down).round() as u32).clamp(1, width)
+    } else {
+        width
+    };
+    let ch = if down < 1.0 {
+        ((height as f32 * down).round() as u32).clamp(1, height)
+    } else {
+        height
+    };
+    let eff_scale_x = scale_x * (cw as f32 / width as f32);
+    let eff_scale_y = scale_y * (ch as f32 / height as f32);
+
+    let rendered = SVG_TEXT_CANVAS.with(|slot| -> Result<Vec<u8>> {
+        let mut slot = slot
+            .try_borrow_mut()
+            .context("SVG fallback text canvas reentrantly borrowed")?;
+        if slot.is_none() {
+            *slot = Some(TextCanvas::new()?);
+        }
+        let canvas = slot.as_mut().context("SVG fallback text canvas unavailable")?;
+        if ch < canvas.canvas.height() {
+            canvas.canvas.set_height(ch);
+        }
+        if canvas.canvas.width() != cw {
+            canvas.canvas.set_width(cw);
+        }
+        if canvas.canvas.height() != ch {
+            canvas.canvas.set_height(ch);
+        }
+        let ctx = &canvas.context;
+        let _ = ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        ctx.clear_rect(0.0, 0.0, f64::from(cw), f64::from(ch));
+
+        for item in texts {
+            ctx.save();
+            let [sx, ky, kx, sy, tx, ty] = item.transform;
+            let _ = ctx.set_transform(
+                f64::from(eff_scale_x * sx),
+                f64::from(eff_scale_y * ky),
+                f64::from(eff_scale_x * kx),
+                f64::from(eff_scale_y * sy),
+                f64::from(eff_scale_x * tx),
+                f64::from(eff_scale_y * ty),
+            );
+            let style = if item.italic { "italic " } else { "" };
+            let css_font = format!(
+                "{style}{} {:.2}px {}",
+                item.font_weight,
+                item.font_size.max(1.0),
+                item.font_family
+            );
+            ctx.set_font("12px sans-serif");
+            ctx.set_font(&css_font);
+            let align = match item.anchor {
+                SvgTextAnchor::Start => "left",
+                SvgTextAnchor::Middle => "center",
+                SvgTextAnchor::End => "right",
+            };
+            ctx.set_text_align(align);
+            let baseline = match item.baseline {
+                SvgDominantBaseline::Alphabetic => "alphabetic",
+                SvgDominantBaseline::Middle => "middle",
+                SvgDominantBaseline::Hanging => "hanging",
+                SvgDominantBaseline::Ideographic => "ideographic",
+            };
+            ctx.set_text_baseline(baseline);
+            let [r, g, b, a] = item.rgba;
+            let alpha = f32::from(a) / 255.0;
+            ctx.set_fill_style_str(&format!("rgba({r}, {g}, {b}, {alpha:.4})"));
+            let _ = js_sys::Reflect::set(
+                ctx.as_ref(),
+                &JsValue::from_str("direction"),
+                &JsValue::from_str("ltr"),
+            );
+            let _ = ctx.fill_text(&item.text, f64::from(item.x), f64::from(item.y));
+            ctx.restore();
+        }
+
+        let image = ctx
+            .get_image_data(0.0, 0.0, f64::from(cw), f64::from(ch))
+            .map_err(|error| anyhow!("reading SVG fallback text pixels: {error:?}"))?;
+        Ok(image.data().0)
+    });
+
+    let Ok(src) = rendered else {
+        return;
+    };
+    let expected_src = (cw as usize) * (ch as usize) * 4;
+    if src.len() != expected_src {
+        return;
+    }
+
+    // Porter-Duff source-over: `src` is unpremultiplied RGBA from Canvas2D,
+    // `pixmap_rgba` is premultiplied RGBA from tiny_skia::Pixmap.
+    let blend = |dst: &mut [u8], s: &[u8]| {
+        let sa = u32::from(s[3]);
+        if sa == 0 {
+            return;
+        }
+        let inv_a = 255 - sa;
+        dst[0] = ((u32::from(s[0]) * sa + u32::from(dst[0]) * inv_a + 127) / 255).min(255) as u8;
+        dst[1] = ((u32::from(s[1]) * sa + u32::from(dst[1]) * inv_a + 127) / 255).min(255) as u8;
+        dst[2] = ((u32::from(s[2]) * sa + u32::from(dst[2]) * inv_a + 127) / 255).min(255) as u8;
+        dst[3] = (sa + (u32::from(dst[3]) * inv_a + 127) / 255).min(255) as u8;
+    };
+
+    if cw == width && ch == height {
+        for (dst, s) in pixmap_rgba.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            blend(dst, s);
+        }
+    } else {
+        let w = width as usize;
+        let h = height as usize;
+        let cw_u = cw as usize;
+        let ch_u = ch as usize;
+        for dy in 0..h {
+            let sy = (dy * ch_u) / h;
+            let src_row = sy * cw_u * 4;
+            let dst_row = dy * w * 4;
+            for dx in 0..w {
+                let sx = (dx * cw_u) / w;
+                let s_off = src_row + sx * 4;
+                let d_off = dst_row + dx * 4;
+                blend(&mut pixmap_rgba[d_off..d_off + 4], &src[s_off..s_off + 4]);
+            }
+        }
+    }
 }
