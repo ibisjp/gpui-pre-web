@@ -1,3 +1,4 @@
+// Modified by ibis inc. (2026-12-13, ibisOffice K0230/#404): deliver dropped File bytes and drop coordinates to a registered web file-drop handler.
 // Also modified by ibis inc. (ibisOffice K0147): touchend's default is cancelled only when the event can be cancelled.
 // Modified by ibis inc. (#209): two-finger touch is turned into PinchEvent (gpui's shared PinchTracker).
 // Also modified by ibis inc.: the hidden IME element is placed at the text being composed, and at the caret on the keydown before the composition starts.
@@ -21,6 +22,23 @@ use wasm_bindgen::prelude::*;
 
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
+
+/// Maximum number of files accepted in a single browser drop event (matches `ibis-office-shell`).
+const MAX_DROPPED_FILES: usize = 64;
+/// Maximum byte length of a single dropped file read into memory (128 MiB).
+const MAX_DROPPED_FILE_BYTES: f64 = 128.0 * 1024.0 * 1024.0;
+
+type FileDropHandler = Rc<dyn Fn(Vec<(String, Vec<u8>)>, Point<Pixels>)>;
+
+thread_local! {
+    static FILE_DROP_HANDLER: std::cell::RefCell<Option<FileDropHandler>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Registers the browser file-drop callback receiving `(file_name, bytes)` pairs and the drop point
+/// in canvas CSS pixels (ibisOffice K0230 / #404).
+pub fn set_file_drop_handler(handler: impl Fn(Vec<(String, Vec<u8>)>, Point<Pixels>) + 'static) {
+    FILE_DROP_HANDLER.with(|slot| *slot.borrow_mut() = Some(Rc::new(handler)));
+}
 
 pub struct WebEventListeners {
     _handles: Vec<EventListenerHandle>,
@@ -164,6 +182,7 @@ impl WebWindowInner {
             self.register_pointer_leave(),
             self.register_wheel(),
             self.register_context_menu(),
+            self.register_dragenter(),
             self.register_dragover(),
             self.register_drop(),
             self.register_key_down(),
@@ -806,23 +825,100 @@ impl WebWindowInner {
         })
     }
 
-    /// Browsers only expose dropped files as `File` objects, never as
-    /// filesystem paths, so no `FileDrop` input can be synthesized: GPUI's
-    /// `ExternalPaths` consumers would try to read paths that don't exist.
-    /// The events are still intercepted so the browser doesn't navigate to
-    /// the dropped file. Delivering actual file drops would require plumbing
-    /// `File` contents through a web-specific channel.
-    fn register_dragover(self: &Rc<Self>) -> EventListenerHandle {
-        self.listen("dragover", move |event: JsValue| {
+    /// Prevents the browser from navigating to a dropped file and delivers dropped
+    /// `File` contents `(name, bytes)` together with the canvas drop coordinates to
+    /// the callback registered via [`set_file_drop_handler`] (ibisOffice K0230 / #404).
+    fn register_dragenter(self: &Rc<Self>) -> EventListenerHandle {
+        self.listen("dragenter", move |event: JsValue| {
             let event: web_sys::DragEvent = event.unchecked_into();
             event.prevent_default();
         })
     }
 
+    fn register_dragover(self: &Rc<Self>) -> EventListenerHandle {
+        self.listen("dragover", move |event: JsValue| {
+            let event: web_sys::DragEvent = event.unchecked_into();
+            event.prevent_default();
+            if let Some(dt) = event.data_transfer() {
+                dt.set_drop_effect("copy");
+            }
+        })
+    }
+
     fn register_drop(self: &Rc<Self>) -> EventListenerHandle {
+        let this = Rc::clone(self);
         self.listen("drop", move |event: JsValue| {
             let event: web_sys::DragEvent = event.unchecked_into();
             event.prevent_default();
+
+            let rect = this.canvas.get_bounding_client_rect();
+            let position = point(
+                px((event.client_x() as f64 - rect.left()) as f32),
+                px((event.client_y() as f64 - rect.top()) as f32),
+            );
+
+            // Snapshot File handles synchronously before the drop event finishes (the browser
+            // clears DataTransferItemList once the synchronous listener returns).
+            let Some(dt) = event.data_transfer() else {
+                return;
+            };
+            let mut files: Vec<(String, web_sys::File)> = Vec::new();
+            let items = dt.items();
+            for i in 0..items.length() {
+                if files.len() >= MAX_DROPPED_FILES {
+                    break;
+                }
+                let Some(item) = items.get(i) else { continue };
+                if item.kind() != "file" {
+                    continue;
+                }
+                if let Ok(Some(file)) = item.get_as_file() {
+                    if file.size() <= MAX_DROPPED_FILE_BYTES {
+                        files.push((file.name(), file));
+                    }
+                }
+            }
+            if files.is_empty()
+                && let Ok(file_list) = js_sys::Reflect::get(dt.as_ref(), &JsValue::from_str("files"))
+                && !file_list.is_null()
+                && !file_list.is_undefined()
+            {
+                let len = js_sys::Reflect::get(&file_list, &JsValue::from_str("length"))
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0) as u32;
+                for i in 0..len {
+                    if files.len() >= MAX_DROPPED_FILES {
+                        break;
+                    }
+                    if let Ok(entry) = js_sys::Reflect::get(&file_list, &JsValue::from(i))
+                        && let Ok(file) = entry.dyn_into::<web_sys::File>()
+                        && file.size() <= MAX_DROPPED_FILE_BYTES
+                    {
+                        files.push((file.name(), file));
+                    }
+                }
+            }
+            if files.is_empty() {
+                return;
+            }
+
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut loaded = Vec::with_capacity(files.len());
+                for (name, file) in files {
+                    if let Ok(buffer) = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
+                        let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                        loaded.push((name, bytes));
+                    }
+                }
+                if loaded.is_empty() {
+                    return;
+                }
+                let handler = FILE_DROP_HANDLER.with(|slot| slot.borrow().clone());
+                if let Some(handler) = handler {
+                    handler(loaded, position);
+                }
+            });
         })
     }
 

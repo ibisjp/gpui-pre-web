@@ -1,3 +1,4 @@
+// Modified by ibis inc. (2026-12-13, ibisOffice K0230/#404): re-export `set_file_drop_handler` for browser file drops.
 //! GPUI's browser platform uses one document-owned canvas and supports one top-level window.
 //! Browser WebGPU is preferred by default, with an automatic WebGL2 fallback. Applications can
 //! force either backend with `WebBackendPreference`. Opening a second top-level window, or
@@ -40,6 +41,8 @@ mod window;
 pub use dispatcher::WebDispatcher;
 #[cfg(target_family = "wasm")]
 pub use display::WebDisplay;
+#[cfg(target_family = "wasm")]
+pub use events::set_file_drop_handler;
 #[cfg(target_family = "wasm")]
 pub use gpui_wgpu::WebBackendPreference;
 #[cfg(target_family = "wasm")]
