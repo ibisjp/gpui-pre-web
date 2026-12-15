@@ -497,6 +497,7 @@ mod tests {
             descent: px(3.0),
             len: index * 2,
             ligatures: Vec::new(),
+            bidi: Vec::new(),
         }
     }
 
