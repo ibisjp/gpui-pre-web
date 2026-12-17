@@ -8,6 +8,8 @@
 // Also modified by ibis inc. (#267): a recognized touch tap draws the pending frame inside the tap's `pointerup`, so the soft keyboard
 // is asked for while iOS Safari still counts the call as part of the user's gesture.
 // Modified by ibis inc. for ibisOffice (2026-12-03): the unused `PinchTracker` import is removed (no warnings).
+// Modified by ibis inc. for ibisOffice (2026-12-17, #454): an Enter, Backspace or Delete given to the app by its keydown is not given
+// again by its `beforeinput`.
 
 use std::{collections::HashMap, rc::Rc};
 
@@ -963,6 +965,7 @@ impl WebWindowInner {
 
             let is_held = event.repeat();
             let key_char = compute_key_char(&event, &key, &modifiers);
+            let editing_key = is_editing_key(&key);
 
             let keystroke = Keystroke {
                 modifiers,
@@ -976,12 +979,21 @@ impl WebWindowInner {
                 prefer_character_input: false,
             }));
 
+            let given = result.is_some();
             if let Some(result) = result {
                 if !result.propagate {
                     event.prevent_default();
                     this.schedule_ime_mirror_sync();
                     return;
                 }
+            }
+
+            // ibis (ibisOffice #454): the app has had this key. Its `beforeinput` (`insertLineBreak`, `deleteContentBackward`,
+            // `deleteContentForward`) would give it again, as a new keystroke, to what has the focus now: a size typed in the
+            // toolbar's field and Enter moves the focus to the document, and the second Enter put a paragraph in the place of the
+            // selected text. A software keyboard's key is not here (`Unidentified`, 229: it returned above), and comes by `beforeinput`.
+            if editing_key && given {
+                event.prevent_default();
             }
 
             if keystroke_inserts_text(&modifiers, this.is_mac)
@@ -1235,7 +1247,8 @@ impl WebWindowInner {
     /// ordinary edits deliberately proceed to the element and are imported
     /// by `register_input`. Desktop keystrokes never reach this handler,
     /// because `register_key_down` calls `preventDefault()` for every
-    /// keystroke it inserts, which cancels the corresponding `beforeinput`.
+    /// keystroke it inserts and for the keys `is_editing_key` names, which
+    /// cancels the corresponding `beforeinput`.
     fn register_before_input(self: &Rc<Self>) -> EventListenerHandle {
         let this = Rc::clone(self);
         self.listen_input("beforeinput", move |event: JsValue| {
@@ -1468,6 +1481,11 @@ impl WebWindowInner {
             );
         })
     }
+}
+
+/// The keys a hardware keyboard sends both as `keydown` and as a `beforeinput` that `register_before_input` makes a keystroke of (ibis).
+fn is_editing_key(key: &str) -> bool {
+    matches!(key, "enter" | "backspace" | "delete")
 }
 
 fn dom_key_to_gpui_key(event: &web_sys::KeyboardEvent) -> String {
